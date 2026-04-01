@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//Users/dawitgirma/fuelbot-admin/**)",
+      "Read(//Users/dawitgirma/fuelbot-admin/app/**)"
+    ]
+  }
+}
