@@ -216,12 +216,21 @@ async function getUserAlerts(telegramId) {
 }
 
 async function saveUserAlert(telegramId, stationId, fuelType) {
-  const { error } = await supabaseAdmin.from("user_alerts").upsert({
-    telegram_id: telegramId,
-    station_id: stationId,
-    fuel_type: fuelType.toLowerCase(),
-    active: true,
-  }, { onConflict: "telegram_id,station_id,fuel_type" });
+  const ft = fuelType.toLowerCase();
+
+  // Delete any existing row for this combo first (active or not) so we don't
+  // need a unique constraint on (telegram_id, station_id, fuel_type).
+  await supabaseAdmin
+    .from("user_alerts")
+    .delete()
+    .eq("telegram_id", telegramId)
+    .eq("station_id", stationId)
+    .eq("fuel_type", ft);
+
+  // Insert a fresh active alert
+  const { error } = await supabaseAdmin
+    .from("user_alerts")
+    .insert({ telegram_id: telegramId, station_id: stationId, fuel_type: ft, active: true });
   if (error) throw error;
 }
 
