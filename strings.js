@@ -50,6 +50,7 @@ const STRINGS = {
 
     // ── Main menu buttons ──────────────────────────────────────────────────
     btn_find_nearby: "📍 Find Fuel Near Me",
+    btn_available_stations: "🟢 Available Now",
     btn_browse_stations: "🔍 Browse All Stations",
     btn_report: "📢 Report Fuel Status",
     btn_alerts: "🔔 Manage My Alerts",
@@ -78,6 +79,17 @@ const STRINGS = {
     btn_filter_diesel: "Diesel 🛢️",
     btn_filter_kerosene: "Kerosene 🔥",
     no_fuel_for_type: "No stations currently have {{fuel}} available.",
+
+    // ── Available stations ─────────────────────────────────────────────────
+    available_stations_title:
+      "*🟢 Stations With Fuel Available*\n\n" +
+      "Only stations that have fuel right now.\n\n" +
+      "Filter by fuel type:",
+    no_available_stations:
+      "⚠️ No stations currently have *{{fuel}}* available.\n\n" +
+      "_Set an alert to be notified when fuel comes back._",
+    available_count: "_🟢 {{count}} station(s) with {{fuel}} available right now_",
+
     browse_showing: "_Showing {{from}}–{{to}} of {{total}} stations_",
     btn_load_more: "Load {{n}} more ↓",
     browse_end: "_That's all {{total}} stations._",
@@ -159,6 +171,7 @@ const STRINGS = {
       "*Commands:*\n" +
       "/start — Main menu\n" +
       "/nearby — Find fuel near your location\n" +
+      "/available — Stations with fuel available now\n" +
       "/report — Report fuel status at a station\n" +
       "/alerts — Manage your fuel alerts\n" +
       "/stations — List all stations\n" +
@@ -205,12 +218,13 @@ const STRINGS = {
     fuel_kerosene: "Kerosene",
 
     // ── Persistent keyboard buttons ────────────────────────────────────────
-    kb_nearby:   "📍 Find Nearby",
-    kb_report:   "📢 Report",
-    kb_stations: "📋 All Stations",
-    kb_alerts:   "🔔 My Alerts",
-    kb_language: "🌐 Language",
-    kb_help:     "❓ Help",
+    kb_nearby:    "📍 Find Nearby",
+    kb_available: "🟢 Available Now",
+    kb_report:    "📢 Report",
+    kb_alerts:    "🔔 My Alerts",
+    kb_stations:  "📋 All Stations",
+    kb_language:  "🌐 Language",
+    kb_help:      "❓ Help",
 
     // ── Distance ───────────────────────────────────────────────────────────
     distance_m: "{{dist}}m away",
@@ -271,6 +285,7 @@ const STRINGS = {
 
     // ── Main menu buttons ──────────────────────────────────────────────────
     btn_find_nearby: "📍 ነዳጅ በአቅራቢያዬ ፈልግ",
+    btn_available_stations: "🟢 አሁን ያለ ነዳጅ",
     btn_browse_stations: "🔍 ሁሉንም ጣቢያዎች ዳስስ",
     btn_report: "📢 የነዳጅ ሁኔታ ሪፖርት አድርግ",
     btn_alerts: "🔔 ማስጠንቀቂያዎቼን አስተዳድር",
@@ -299,6 +314,17 @@ const STRINGS = {
     btn_filter_diesel: "ዲዝል 🛢️",
     btn_filter_kerosene: "ኬሮሲን 🔥",
     no_fuel_for_type: "አሁን {{fuel}} ያለው ጣቢያ አልተገኘም።",
+
+    // ── Available stations ─────────────────────────────────────────────────
+    available_stations_title:
+      "*🟢 ነዳጅ ያላቸው ጣቢያዎች*\n\n" +
+      "አሁን ነዳጅ ያላቸው ጣቢያዎች ብቻ።\n\n" +
+      "በነዳጅ አይነት ይፈልጉ:",
+    no_available_stations:
+      "⚠️ አሁን *{{fuel}}* ያለው ጣቢያ አልተገኘም።\n\n" +
+      "_ነዳጅ ሲገኝ ለማወቅ ማስጠንቀቂያ ያዘጋጁ።_",
+    available_count: "_🟢 {{count}} ጣቢያ(ዎች) አሁን {{fuel}} አላቸው_",
+
     browse_showing: "_{{from}}–{{to}} ከ{{total}} ጣቢያዎች_",
     btn_load_more: "{{n}} ተጨማሪ ጣቢያ ↓",
     browse_end: "_ሁሉም {{total}} ጣቢያዎች ታይተዋል።_",
@@ -380,6 +406,7 @@ const STRINGS = {
       "*ትዕዛዞች:*\n" +
       "/start — ዋና ምናሌ\n" +
       "/nearby — ቅርብ ነዳጅ ፈልግ\n" +
+      "/available — አሁን ነዳጅ ያላቸው ጣቢያዎች\n" +
       "/report — ሪፖርት አድርግ\n" +
       "/alerts — ማስጠንቀቂያ አስተዳድር\n" +
       "/stations — ሁሉም ጣቢያዎች\n" +
@@ -426,12 +453,13 @@ const STRINGS = {
     fuel_kerosene: "ኬሮሲን",
 
     // ── Persistent keyboard buttons ────────────────────────────────────────
-    kb_nearby:   "📍 ቅርብ ጣቢያ",
-    kb_report:   "📢 ሪፖርት",
-    kb_stations: "📋 ሁሉም ጣቢያዎች",
-    kb_alerts:   "🔔 ማስጠንቀቂያዎቼ",
-    kb_language: "🌐 ቋንቋ",
-    kb_help:     "❓ እርዳታ",
+    kb_nearby:    "📍 ቅርብ ጣቢያ",
+    kb_available: "🟢 አሁን ያለ",
+    kb_report:    "📢 ሪፖርት",
+    kb_alerts:    "🔔 ማስጠንቀቂያዎቼ",
+    kb_stations:  "📋 ሁሉም ጣቢያዎች",
+    kb_language:  "🌐 ቋንቋ",
+    kb_help:      "❓ እርዳታ",
 
     // ── Distance ───────────────────────────────────────────────────────────
     distance_m: "{{dist}}ሜ ርቀት",

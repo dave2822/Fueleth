@@ -19,9 +19,18 @@ const { t } = require("./strings");
 
 // ─── Clients ────────────────────────────────────────────────────────────────
 const bot = new Telegraf(process.env.BOT_TOKEN);
+
+// Anon client — used for user-initiated reads (stations, fuel status)
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_KEY
+);
+
+// Service-role client — bypasses RLS; used for all alert operations and
+// any server-side write where the anon key would be blocked by row-level security
+const supabaseAdmin = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY
 );
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -182,30 +191,48 @@ async function submitReport({ stationId, userId, fuelType, status, queueLevel, n
 }
 
 async function getUserAlerts(telegramId) {
-  const { data } = await supabase
+  // Use service key — anon RLS policies may block reads on user_alerts
+  const { data: alerts, error } = await supabaseAdmin
     .from("user_alerts")
-    .select("*, stations(id, name)")
+    .select("*")
     .eq("telegram_id", telegramId)
-    .eq("active", true);           // only show alerts that haven't fired yet
-  return data || [];
+    .eq("active", true);
+
+  if (error) {
+    log("error", "getUserAlerts DB error", { err: error.message });
+    return [];
+  }
+  if (!alerts?.length) return [];
+
+  // Batch-fetch station names — avoids relying on a PostgREST FK join
+  const stationIds = [...new Set(alerts.map((a) => a.station_id))];
+  const { data: stations } = await supabaseAdmin
+    .from("stations")
+    .select("id, name")
+    .in("id", stationIds);
+
+  const stationMap = Object.fromEntries((stations || []).map((s) => [s.id, s]));
+  return alerts.map((a) => ({ ...a, stations: stationMap[a.station_id] || null }));
 }
 
 async function saveUserAlert(telegramId, stationId, fuelType) {
-  await supabase.from("user_alerts").upsert({
+  const { error } = await supabaseAdmin.from("user_alerts").upsert({
     telegram_id: telegramId,
     station_id: stationId,
     fuel_type: fuelType.toLowerCase(),
     active: true,
   }, { onConflict: "telegram_id,station_id,fuel_type" });
+  if (error) throw error;
 }
 
 async function removeUserAlert(telegramId, stationId, fuelType) {
-  await supabase
+  const { error } = await supabaseAdmin
     .from("user_alerts")
     .delete()
     .eq("telegram_id", telegramId)
     .eq("station_id", stationId)
     .eq("fuel_type", fuelType.toLowerCase());
+  if (error) throw error;
 }
 
 async function saveUserLocation(telegramId, lat, lng, lang) {
@@ -397,11 +424,12 @@ function formatStationCard(station, lang, showDistance = false) {
 
 function mainMenuKeyboard(lang) {
   return Markup.inlineKeyboard([
-    [Markup.button.callback(t(lang, "btn_find_nearby"), "find_nearby")],
-    [Markup.button.callback(t(lang, "btn_browse_stations"), "browse_stations")],
-    [Markup.button.callback(t(lang, "btn_report"), "report_start")],
-    [Markup.button.callback(t(lang, "btn_alerts"), "manage_alerts")],
-    [Markup.button.callback(t(lang, "btn_how_it_works"), "how_it_works")],
+    [Markup.button.callback(t(lang, "btn_find_nearby"),         "find_nearby")],
+    [Markup.button.callback(t(lang, "btn_available_stations"),  "available_stations")],
+    [Markup.button.callback(t(lang, "btn_browse_stations"),     "browse_stations")],
+    [Markup.button.callback(t(lang, "btn_report"),              "report_start")],
+    [Markup.button.callback(t(lang, "btn_alerts"),              "manage_alerts")],
+    [Markup.button.callback(t(lang, "btn_how_it_works"),        "how_it_works")],
   ]);
 }
 
@@ -420,17 +448,18 @@ function langPickerKeyboard() {
  */
 function persistentKeyboard(lang) {
   return Markup.keyboard([
-    [t(lang, "kb_nearby"),   t(lang, "kb_report")  ],
-    [t(lang, "kb_stations"), t(lang, "kb_alerts")  ],
-    [t(lang, "kb_language"), t(lang, "kb_help")    ],
+    [t(lang, "kb_nearby"),    t(lang, "kb_available")],
+    [t(lang, "kb_report"),    t(lang, "kb_alerts")   ],
+    [t(lang, "kb_stations"),  t(lang, "kb_language") ],
+    [t(lang, "kb_help")],
   ]).resize().persistent();
 }
 
 // All persistent keyboard button labels (both languages) for routing
 const KB_LABELS = new Set([
   ...["en","am"].flatMap((l) => [
-    t(l,"kb_nearby"), t(l,"kb_report"), t(l,"kb_stations"),
-    t(l,"kb_alerts"), t(l,"kb_language"), t(l,"kb_help"),
+    t(l,"kb_nearby"), t(l,"kb_available"), t(l,"kb_report"),
+    t(l,"kb_alerts"), t(l,"kb_stations"),  t(l,"kb_language"), t(l,"kb_help"),
   ])
 ]);
 
@@ -600,6 +629,143 @@ bot.on("location", async (ctx) => {
     await ctx.reply(t(lang, "error_generic"));
   }
 });
+
+// ─── Available Stations ───────────────────────────────────────────────────────
+
+bot.command("available", async (ctx) => {
+  initSession(ctx);
+  await showAvailableStations(ctx);
+});
+
+bot.action("available_stations", async (ctx) => {
+  initSession(ctx);
+  await ctx.answerCbQuery();
+  await showAvailableStations(ctx);
+});
+
+/** Show the fuel-type filter buttons for the Available Now view. */
+async function showAvailableStations(ctx) {
+  const lang = getLang(ctx);
+  await ctx.replyWithMarkdown(
+    t(lang, "available_stations_title"),
+    Markup.inlineKeyboard([
+      [
+        Markup.button.callback(t(lang, "btn_filter_all"),      "avail_filter_all"),
+        Markup.button.callback(t(lang, "btn_filter_petrol"),   "avail_filter_petrol"),
+      ],
+      [
+        Markup.button.callback(t(lang, "btn_filter_diesel"),   "avail_filter_diesel"),
+        Markup.button.callback(t(lang, "btn_filter_kerosene"), "avail_filter_kerosene"),
+      ],
+    ])
+  );
+}
+
+// Filter buttons trigger the station list
+["all", ...FUEL_TYPES].forEach((fuel) => {
+  bot.action(`avail_filter_${fuel}`, async (ctx) => {
+    initSession(ctx);
+    await ctx.answerCbQuery();
+    await sendAvailablePage(ctx, fuel, 0);
+  });
+});
+
+// Pagination for Available Now view
+bot.action(/^avail_page_(.+)_(\d+)$/, async (ctx) => {
+  initSession(ctx);
+  await ctx.answerCbQuery();
+  await sendAvailablePage(ctx, ctx.match[1], parseInt(ctx.match[2], 10));
+});
+
+/**
+ * Renders one page of stations that currently have fuel (available OR low).
+ * fuel = "all" | "petrol" | "diesel" | "kerosene"
+ */
+async function sendAvailablePage(ctx, fuel, page) {
+  const lang = getLang(ctx);
+  try {
+    const loc      = ctx.session.lastLocation;
+    const stations = await getStations(loc?.lat, loc?.lng);
+
+    // Keep only stations with at least one fuel entry at available/low status
+    const withFuel = fuel === "all"
+      ? stations.filter((s) =>
+          (s.fuel_status || []).some((f) => f.status === "available" || f.status === "low")
+        )
+      : stations.filter((s) => {
+          const entry = (s.fuel_status || []).find((f) => f.fuel_type === fuel);
+          return entry && (entry.status === "available" || entry.status === "low");
+        });
+
+    const fuelLabel = fuel === "all" ? t(lang, "btn_filter_all") : fuelName(lang, fuel);
+
+    if (!withFuel.length) {
+      await ctx.replyWithMarkdown(
+        t(lang, "no_available_stations", { fuel: fuelLabel }),
+        Markup.inlineKeyboard([
+          [Markup.button.callback(t(lang, "btn_alerts"),    "manage_alerts")],
+          [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
+        ])
+      );
+      return;
+    }
+
+    const total = withFuel.length;
+    const start = page * PAGE_SIZE;
+    const slice = withFuel.slice(start, start + PAGE_SIZE);
+
+    // Show count header on first page only
+    if (page === 0) {
+      await ctx.replyWithMarkdown(
+        t(lang, "available_count", { count: total, fuel: fuelLabel })
+      );
+    }
+
+    for (const s of slice) {
+      await ctx.replyWithMarkdown(
+        formatStationCard(s, lang, /* showDistance */ loc && s.distance_km !== undefined),
+        Markup.inlineKeyboard([
+          [
+            Markup.button.callback(t(lang, "btn_report_status"), `report_at_${s.id}`),
+            Markup.button.callback(t(lang, "btn_alert_me"),       `alert_station_${s.id}`),
+          ],
+          ...(s.latitude && s.longitude ? [[
+            Markup.button.url(
+              t(lang, "btn_get_directions"),
+              `https://www.google.com/maps/dir/?api=1&destination=${s.latitude},${s.longitude}`
+            ),
+          ]] : []),
+        ])
+      );
+    }
+
+    const shown     = Math.min(start + PAGE_SIZE, total);
+    const remaining = total - shown;
+
+    if (remaining > 0) {
+      await ctx.replyWithMarkdown(
+        t(lang, "browse_showing", { from: start + 1, to: shown, total }),
+        Markup.inlineKeyboard([
+          [Markup.button.callback(
+            t(lang, "btn_load_more", { n: Math.min(remaining, PAGE_SIZE) }),
+            `avail_page_${fuel}_${page + 1}`
+          )],
+          [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
+        ])
+      );
+    } else {
+      await ctx.replyWithMarkdown(
+        t(lang, "browse_end", { total }),
+        Markup.inlineKeyboard([
+          [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
+        ])
+      );
+    }
+  } catch (err) {
+    log("error", "sendAvailablePage error", { fuel, page, err: err.message });
+    await ctx.reply(t(lang, "error_load_stations"));
+  }
+}
 
 // ─── Browse All Stations ─────────────────────────────────────────────────────
 
@@ -941,9 +1107,13 @@ bot.on("text", async (ctx, next) => {
   }
 
   // ── Persistent keyboard routing ───────────────────────────────────────────
-  if (text === t(lang, "kb_nearby")   || text === t("en", "kb_nearby")   || text === t("am", "kb_nearby")) {
+  if (text === t(lang, "kb_nearby")    || text === t("en", "kb_nearby")    || text === t("am", "kb_nearby")) {
     ctx.session.step = null;
     return askForLocation(ctx);
+  }
+  if (text === t(lang, "kb_available") || text === t("en", "kb_available") || text === t("am", "kb_available")) {
+    ctx.session.step = null;
+    return showAvailableStations(ctx);
   }
   if (text === t(lang, "kb_report")   || text === t("en", "kb_report")   || text === t("am", "kb_report")) {
     ctx.session.step = null;
@@ -1158,18 +1328,22 @@ async function triggerAlerts(stationId, fuelType, newStatus, stationName) {
   if (newStatus !== "available") return;
 
   try {
-    const { data: alerts } = await supabase
+    // Service key — anon RLS would block this server-side read
+    const { data: alerts, error: alertErr } = await supabaseAdmin
       .from("user_alerts")
       .select("telegram_id")
       .eq("station_id", stationId)
       .eq("fuel_type", fuelType.toLowerCase())
       .eq("active", true);
 
+    if (alertErr) { log("error", "triggerAlerts read error", { err: alertErr.message }); return; }
     if (!alerts?.length) return;
+
+    log("info", "Triggering alerts", { stationId, fuelType, count: alerts.length });
 
     // Fetch user language preferences in one query
     const ids = alerts.map((a) => a.telegram_id);
-    const { data: users } = await supabase
+    const { data: users } = await supabaseAdmin
       .from("users")
       .select("telegram_id, lang")
       .in("telegram_id", ids);
@@ -1219,12 +1393,17 @@ async function triggerAlerts(stationId, fuelType, newStatus, stationName) {
 
     // Deactivate alerts that were successfully sent — prevents repeat spam
     if (notified.length) {
-      await supabase
+      const { error: deactivateErr } = await supabaseAdmin
         .from("user_alerts")
         .update({ active: false })
         .eq("station_id", stationId)
         .eq("fuel_type", fuelType.toLowerCase())
         .in("telegram_id", notified);
+      if (deactivateErr) {
+        log("error", "Alert deactivation failed", { err: deactivateErr.message });
+      } else {
+        log("info", "Alerts deactivated", { count: notified.length, stationId, fuelType });
+      }
     }
   } catch (err) {
     log("error", "Alert trigger error", { err: err.message });
@@ -1260,7 +1439,7 @@ cron.schedule("*/30 * * * *", async () => {
   log("info", "CRON: checking for stale station data");
   try {
     const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-    const { data: stale } = await supabase
+    const { data: stale } = await supabaseAdmin
       .from("fuel_status")
       .select("station_id, stations(name, area)")
       .lt("updated_at", twoHoursAgo)
@@ -1269,7 +1448,7 @@ cron.schedule("*/30 * * * *", async () => {
     if (!stale?.length) return;
 
     const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
-    const { data: activeUsers } = await supabase
+    const { data: activeUsers } = await supabaseAdmin
       .from("users")
       .select("telegram_id, lang")
       .gt("updated_at", sixHoursAgo)
@@ -1335,13 +1514,14 @@ bot.launch().then(async () => {
 
   // Register commands — this creates the "Menu" button next to the text input
   await bot.telegram.setMyCommands([
-    { command: "start",    description: "🏠 Main menu"                         },
-    { command: "nearby",   description: "📍 Find fuel near my location"        },
-    { command: "stations", description: "🔍 Browse all stations"               },
-    { command: "report",   description: "📢 Report fuel status at a station"   },
-    { command: "alerts",   description: "🔔 Manage my fuel alerts"             },
-    { command: "lang",     description: "🌐 Change language / ቋንቋ ቀይር"       },
-    { command: "help",     description: "❓ Help & status icons guide"         },
+    { command: "start",     description: "🏠 Main menu"                            },
+    { command: "nearby",    description: "📍 Find fuel near my location"         },
+    { command: "available", description: "🟢 Stations with fuel available now"   },
+    { command: "stations",  description: "🔍 Browse all stations"                },
+    { command: "report",    description: "📢 Report fuel status at a station"    },
+    { command: "alerts",    description: "🔔 Manage my fuel alerts"              },
+    { command: "lang",      description: "🌐 Change language / ቋንቋ ቀይር"        },
+    { command: "help",      description: "❓ Help & status icons guide"          },
   ]);
   log("info", "Bot commands registered (Menu button active)");
 });
