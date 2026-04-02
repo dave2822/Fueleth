@@ -1198,7 +1198,7 @@ async function submitReportAndConfirm(ctx) {
       ])
     );
 
-    await triggerAlerts(d.stationId, d.fuelType, d.status, station.name);
+    await triggerAlerts(d.stationId, d.fuelType, d.status, station.name, station.latitude, station.longitude);
 
     ctx.session.step = null;
     ctx.session.reportData = {};
@@ -1333,7 +1333,7 @@ bot.action(/^alert_remove_(.+)_(petrol|diesel|kerosene)$/, async (ctx) => {
  * Notify users with active alerts when fuel becomes available.
  * Sends in their saved language if available, otherwise English.
  */
-async function triggerAlerts(stationId, fuelType, newStatus, stationName) {
+async function triggerAlerts(stationId, fuelType, newStatus, stationName, lat, lng) {
   if (newStatus !== "available") return;
 
   try {
@@ -1376,7 +1376,9 @@ async function triggerAlerts(stationId, fuelType, newStatus, stationName) {
               [
                 Markup.button.url(
                   t(userLang, "btn_get_directions"),
-                  `https://maps.google.com/?q=${encodeURIComponent(stationName + " Addis Ababa")}`
+                  lat && lng
+                    ? `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`
+                    : `https://maps.google.com/?q=${encodeURIComponent(stationName + " Addis Ababa")}`
                 ),
               ],
               [
