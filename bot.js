@@ -39,6 +39,8 @@ const NOTE_MAX_LENGTH = 200;
 const REPORT_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes between reports per user
 const DEFAULT_LANG = "en";
 const MAX_REPORT_STATIONS = 20; // Telegram inline keyboard limit is ~100 buttons
+const REPORT_THRESHOLD = 10;          // Reports with same status needed to auto-update fuel_status
+const REPORT_WINDOW_MS = 2 * 60 * 60 * 1000; // Count reports within this rolling window (2h)
 
 // ─── Structured logger ───────────────────────────────────────────────────────
 function log(level, msg, meta = {}) {
@@ -168,10 +170,12 @@ async function getStation(id) {
 }
 
 async function submitReport({ stationId, userId, fuelType, status, queueLevel, note }) {
+  const ft = fuelType.toLowerCase();
+
   const { error: repErr } = await supabase.from("community_reports").insert({
     station_id: stationId,
     user_telegram_id: userId,
-    fuel_type: fuelType.toLowerCase(),
+    fuel_type: ft,
     status,
     queue_level: queueLevel,
     note: note || null,
@@ -179,15 +183,38 @@ async function submitReport({ stationId, userId, fuelType, status, queueLevel, n
   });
   if (repErr) throw repErr;
 
-  // Upsert fuel_status — community_report_count is managed by a DB trigger
+  // Count how many users have reported the same status within the rolling window
+  const windowStart = new Date(Date.now() - REPORT_WINDOW_MS).toISOString();
+  const { count } = await supabase
+    .from("community_reports")
+    .select("*", { count: "exact", head: true })
+    .eq("station_id", stationId)
+    .eq("fuel_type", ft)
+    .eq("status", status)
+    .gte("created_at", windowStart);
+
+  if ((count ?? 0) < REPORT_THRESHOLD) {
+    // Not enough consensus yet — store the report but don't update live status
+    log("info", "Report logged, threshold not yet met", {
+      stationId, ft, status, count, threshold: REPORT_THRESHOLD,
+    });
+    return { thresholdMet: false, count: count ?? 0 };
+  }
+
+  // Threshold met — update the live fuel status
   const { error: updErr } = await supabase.from("fuel_status").upsert({
     station_id: stationId,
-    fuel_type: fuelType.toLowerCase(),
+    fuel_type: ft,
     status,
     queue_level: queueLevel,
     last_community_update: new Date().toISOString(),
   }, { onConflict: "station_id,fuel_type" });
   if (updErr) throw updErr;
+
+  log("info", "Fuel status updated via community consensus", {
+    stationId, ft, status, count,
+  });
+  return { thresholdMet: true, count: count ?? 0 };
 }
 
 async function getUserAlerts(telegramId) {
@@ -1172,7 +1199,7 @@ async function submitReportAndConfirm(ctx) {
   try {
     const station = await getStation(d.stationId);
     if (!station) throw new Error("Station not found");
-    await submitReport({
+    const result = await submitReport({
       stationId: d.stationId,
       userId: ctx.from.id,
       fuelType: d.fuelType,
@@ -1184,21 +1211,42 @@ async function submitReportAndConfirm(ctx) {
     setReportCooldown(ctx.from.id);
 
     const noteLine = d.note ? t(lang, "note_line", { note: d.note }) : "";
-    await ctx.replyWithMarkdown(
-      t(lang, "report_success", {
-        station: station.name,
-        fuel: fuelName(lang, d.fuelType),
-        status: statusLabel(lang, d.status),
-        queue: queueLabel(lang, d.queueLevel),
-        note: noteLine,
-      }),
-      Markup.inlineKeyboard([
-        [Markup.button.callback(t(lang, "btn_report_another"), "report_start")],
-        [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
-      ])
-    );
 
-    await triggerAlerts(d.stationId, d.fuelType, d.status, station.name, station.latitude, station.longitude);
+    if (!result.thresholdMet) {
+      const remaining = REPORT_THRESHOLD - result.count;
+      const pendingNote = lang === "am"
+        ? `\n\n_📊 ${result.count} ሪፖርቶች ተመዝግበዋል። ሁኔታው ለመቀየር ${remaining} ተጨማሪ ያስፈልጋል።_`
+        : `\n\n_📊 ${result.count} report${result.count !== 1 ? "s" : ""} recorded. ${remaining} more needed before the status updates._`;
+
+      await ctx.replyWithMarkdown(
+        t(lang, "report_success", {
+          station: station.name,
+          fuel: fuelName(lang, d.fuelType),
+          status: statusLabel(lang, d.status),
+          queue: queueLabel(lang, d.queueLevel),
+          note: noteLine,
+        }) + pendingNote,
+        Markup.inlineKeyboard([
+          [Markup.button.callback(t(lang, "btn_report_another"), "report_start")],
+          [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
+        ])
+      );
+    } else {
+      await ctx.replyWithMarkdown(
+        t(lang, "report_success", {
+          station: station.name,
+          fuel: fuelName(lang, d.fuelType),
+          status: statusLabel(lang, d.status),
+          queue: queueLabel(lang, d.queueLevel),
+          note: noteLine,
+        }),
+        Markup.inlineKeyboard([
+          [Markup.button.callback(t(lang, "btn_report_another"), "report_start")],
+          [Markup.button.callback(t(lang, "btn_main_menu"), "main_menu")],
+        ])
+      );
+      await triggerAlerts(d.stationId, d.fuelType, d.status, station.name, station.latitude, station.longitude);
+    }
 
     ctx.session.step = null;
     ctx.session.reportData = {};
