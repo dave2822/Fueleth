@@ -2,7 +2,11 @@
   "permissions": {
     "allow": [
       "Read(//Users/dawitgirma/fuelbot-admin/**)",
-      "Read(//Users/dawitgirma/fuelbot-admin/app/**)"
+      "Read(//Users/dawitgirma/fuelbot-admin/app/**)",
+      "Bash(node scripts/scrape-stations.js)",
+      "Bash(nvm ls:*)",
+      "Bash(~/.nvm/versions/node/v20.13.1/bin/node scripts/scrape-stations.js)",
+      "Bash(node -e ':*)"
     ]
   }
 }

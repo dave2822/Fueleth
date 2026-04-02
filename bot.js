@@ -39,11 +39,34 @@ function log(level, msg, meta = {}) {
 }
 
 // ─── Rate limiting ───────────────────────────────────────────────────────────
-const reportCooldowns = new Map(); // userId -> last report timestamp
+// In-memory cache for the hot path; DB check as fallback after a bot restart.
+const reportCooldowns = new Map(); // userId -> last report timestamp (ms)
 
-function isRateLimited(userId) {
+async function isRateLimited(userId) {
+  // Fast path: still warm in memory
   const last = reportCooldowns.get(userId);
-  return last && Date.now() - last < REPORT_COOLDOWN_MS;
+  if (last && Date.now() - last < REPORT_COOLDOWN_MS) return true;
+
+  // Cold path: bot may have restarted — check the most recent report in the DB
+  try {
+    const { data } = await supabase
+      .from("community_reports")
+      .select("created_at")
+      .eq("user_telegram_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (data?.created_at) {
+      const elapsed = Date.now() - new Date(data.created_at).getTime();
+      if (elapsed < REPORT_COOLDOWN_MS) {
+        // Re-prime in-memory cache so subsequent calls are fast
+        reportCooldowns.set(userId, Date.now() - elapsed);
+        return true;
+      }
+    }
+  } catch (_) { /* non-critical — fall through and allow the report */ }
+
+  return false;
 }
 
 function setReportCooldown(userId) {
@@ -89,16 +112,16 @@ bot.use(async (ctx, next) => {
 });
 
 function initSession(ctx) {
-  if (!ctx.session) {
-    ctx.session = {
-      lang: DEFAULT_LANG,
-      step: null,
-      reportData: {},
-      alertPrefs: {},
-      lastLocation: null,
-      consented: false,
-    };
-  }
+  // Telegraf's session() middleware always provides ctx.session = {}, so
+  // `!ctx.session` is always false. Check individual keys instead so that
+  // a bot restart (which wipes the in-memory store) is handled gracefully.
+  if (!ctx.session)                          ctx.session = {};
+  if (ctx.session.lang       === undefined)  ctx.session.lang        = DEFAULT_LANG;
+  if (ctx.session.step       === undefined)  ctx.session.step        = null;
+  if (ctx.session.reportData === undefined)  ctx.session.reportData  = {};
+  if (ctx.session.alertPrefs === undefined)  ctx.session.alertPrefs  = {};
+  if (ctx.session.lastLocation === undefined) ctx.session.lastLocation = null;
+  if (ctx.session.consented  === undefined)  ctx.session.consented   = false;
 }
 
 function getLang(ctx) {
@@ -161,8 +184,9 @@ async function submitReport({ stationId, userId, fuelType, status, queueLevel, n
 async function getUserAlerts(telegramId) {
   const { data } = await supabase
     .from("user_alerts")
-    .select("*")
-    .eq("telegram_id", telegramId);
+    .select("*, stations(id, name)")
+    .eq("telegram_id", telegramId)
+    .eq("active", true);           // only show alerts that haven't fired yet
   return data || [];
 }
 
@@ -716,7 +740,7 @@ FUEL_TYPES.concat(["all"]).forEach((fuel) => {
 });
 
 // "Load more" pagination button — list_page_{fuel}_{page}
-bot.action(/list_page_(.+)_(\d+)/, async (ctx) => {
+bot.action(/^list_page_(.+)_(\d+)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   const lang = getLang(ctx);
@@ -759,7 +783,7 @@ bot.action("report_start", async (ctx) => {
   await startReportFlow(ctx, null);
 });
 
-bot.action(/report_at_(.+)/, async (ctx) => {
+bot.action(/^report_at_(.+)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   await startReportFlow(ctx, ctx.match[1]);
@@ -803,7 +827,7 @@ async function startReportFlow(ctx, preselectedStationId) {
   }
 }
 
-bot.action(/rpt_st_(.+)/, async (ctx) => {
+bot.action(/^rpt_st_(.+)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   ctx.session.reportData.stationId = ctx.match[1];
@@ -949,15 +973,26 @@ bot.on("text", async (ctx, next) => {
 
 async function submitReportAndConfirm(ctx) {
   const lang = getLang(ctx);
-  const d = ctx.session.reportData;
+  const d = ctx.session.reportData || {};
 
-  if (isRateLimited(ctx.from.id)) {
+  // Guard: required fields missing — most likely the bot restarted mid-flow.
+  // Reset the flow and ask the user to start over.
+  if (!d.stationId || !d.fuelType || !d.status || !d.queueLevel) {
+    ctx.session.step       = null;
+    ctx.session.reportData = {};
+    await ctx.reply(t(lang, "error_generic"));
+    await ctx.replyWithMarkdown(t(lang, "back_to_menu"), mainMenuKeyboard(lang));
+    return;
+  }
+
+  if (await isRateLimited(ctx.from.id)) {
     await ctx.reply(t(lang, "rate_limited"));
     return;
   }
 
   try {
     const station = await getStation(d.stationId);
+    if (!station) throw new Error("Station not found");
     await submitReport({
       stationId: d.stationId,
       userId: ctx.from.id,
@@ -1007,7 +1042,7 @@ bot.action("manage_alerts", async (ctx) => {
   await showAlertMenu(ctx);
 });
 
-bot.action(/alert_station_(.+)/, async (ctx) => {
+bot.action(/^alert_station_(.+)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   const lang = getLang(ctx);
@@ -1028,7 +1063,7 @@ bot.action(/alert_station_(.+)/, async (ctx) => {
   );
 });
 
-bot.action(/alert_set_(.+)_(.+)/, async (ctx) => {
+bot.action(/^alert_set_(.+)_(petrol|diesel|kerosene|all)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   const lang = getLang(ctx);
@@ -1080,17 +1115,13 @@ async function showAlertMenu(ctx) {
     const buttons = [];
 
     for (const a of alerts) {
-      const station = await getStation(a.station_id);
-      text += t(lang, "alert_entry", {
-        station: station.name,
-        fuel: fuelName(lang, a.fuel_type),
-      });
+      // Station name comes from the join in getUserAlerts — no extra DB call needed
+      const stationName = a.stations?.name || "Unknown Station";
+      const fuel        = fuelName(lang, a.fuel_type);
+      text += t(lang, "alert_entry", { station: stationName, fuel });
       buttons.push([
         Markup.button.callback(
-          t(lang, "btn_remove_alert", {
-            station: station.name,
-            fuel: fuelName(lang, a.fuel_type),
-          }),
+          t(lang, "btn_remove_alert", { station: stationName, fuel }),
           `alert_remove_${a.station_id}_${a.fuel_type}`
         ),
       ]);
@@ -1104,7 +1135,7 @@ async function showAlertMenu(ctx) {
   }
 }
 
-bot.action(/alert_remove_(.+)_(.+)/, async (ctx) => {
+bot.action(/^alert_remove_(.+)_(petrol|diesel|kerosene)$/, async (ctx) => {
   initSession(ctx);
   await ctx.answerCbQuery();
   const lang = getLang(ctx);
@@ -1165,13 +1196,25 @@ async function triggerAlerts(stationId, fuelType, newStatus, stationName) {
                   `https://maps.google.com/?q=${encodeURIComponent(stationName + " Addis Ababa")}`
                 ),
               ],
+              [
+                Markup.button.callback(
+                  t(userLang, "btn_report_status"),
+                  `report_at_${stationId}`
+                ),
+              ],
             ]),
           }
         );
         notified.push(alert.telegram_id);
       } catch (e) {
-        // User may have blocked the bot — silently skip
+        // 403 = user blocked the bot; other errors are network/rate-limit issues
+        const code = e.response?.error_code || e.code;
+        if (code !== 403) {
+          log("warn", "Alert send failed", { userId: alert.telegram_id, code, msg: e.message });
+        }
       }
+      // Stay well under Telegram's 30 messages/second global limit
+      await new Promise((r) => setTimeout(r, 50));
     }
 
     // Deactivate alerts that were successfully sent — prevents repeat spam

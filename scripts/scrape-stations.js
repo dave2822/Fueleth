@@ -126,24 +126,69 @@ async function fromHERE() {
 
   console.log("\n📡 Source 2: HERE Maps");
 
-  const SEARCHES = [
-    "fuel station",
-    "petrol station",
-    "gas station",
-    "NOC Ethiopia",
-    "Total Addis Ababa",
-    "Oilibya Addis Ababa",
-    "Nile Petroleum",
-    "Kobil Ethiopia",
-  ];
-
   const seen    = new Set();
   const results = [];
 
-  for (const q of SEARCHES) {
+  function addItem(item) {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    const lat = item.position?.lat;
+    const lng = item.position?.lng;
+    if (!lat || !lng) return false;
+    const addr = item.address;
+    results.push({
+      name:      item.title,
+      area:      detectArea([addr?.district, addr?.subdistrict, addr?.label, item.title].join(" ")),
+      address:   addr?.label || null,
+      latitude:  lat,
+      longitude: lng,
+      source:    "here",
+    });
+    return true;
+  }
+
+  // ── Part A: Browse by category 700-7600-0116 (Petrol/Gas Station) ───────────
+  // This is the most reliable way — returns all stations regardless of name.
+  console.log("   Part A: category browse (petrol/gas stations)...");
+  try {
+    for (let offset = 0; offset < 600; offset += 100) {
+      const url =
+        `https://browse.search.hereapi.com/v1/browse` +
+        `?at=${CENTER.lat},${CENTER.lng}` +
+        `&categories=700-7600-0116` +
+        `&in=circle:${CENTER.lat},${CENTER.lng};r=${RADIUS_M}` +
+        `&limit=100` +
+        `&offset=${offset}` +
+        `&apiKey=${key}`;
+
+      const res  = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const items = data.items || [];
+      if (!items.length) break;
+
+      let added = 0;
+      for (const item of items) { if (addItem(item)) added++; }
+      console.log(`   offset ${offset}: ${items.length} items, ${added} new`);
+      if (items.length < 100) break;
+      await sleep(200);
+    }
+  } catch (e) { console.log(`   Browse ❌ ${e.message}`); }
+
+  // ── Part B: Keyword search for Ethiopian fuel brands not in the category ─────
+  const BRAND_QUERIES = [
+    "NOC Ethiopia fuel",
+    "Total service station Addis",
+    "Oilibya Ethiopia Addis",
+    "Nile Petroleum Addis Ababa",
+    "Kobil Ethiopia Addis",
+    "Bekele Walelegn fuel",
+  ];
+
+  console.log("   Part B: brand keyword search...");
+  for (const q of BRAND_QUERIES) {
     process.stdout.write(`   "${q}"... `);
     try {
-      // HERE Discover API — up to 100 results per call
       const url =
         `https://discover.search.hereapi.com/v1/discover` +
         `?at=${CENTER.lat},${CENTER.lng}` +
@@ -159,35 +204,19 @@ async function fromHERE() {
       let added = 0;
 
       for (const item of items) {
-        // Only keep fuel/petrol categories
+        // Only keep items that look like fuel stations
         const cats = (item.categories || []).map((c) => c.id);
-        const isFuel = cats.some((c) => c.startsWith("700-7600") || c.startsWith("700-7400"));
-        if (!isFuel && !item.title?.toLowerCase().match(/fuel|petrol|gas|noc|total|oil|kobil|nile/)) continue;
-
-        const lat = item.position?.lat;
-        const lng = item.position?.lng;
-        if (!lat || !lng) continue;
-
-        const hereId = item.id;
-        if (seen.has(hereId)) continue;
-        seen.add(hereId);
-        added++;
-
-        const addr = item.address;
-        results.push({
-          name:      item.title,
-          area:      detectArea([addr?.district, addr?.subdistrict, addr?.label, item.title].join(" ")),
-          address:   addr?.label || null,
-          latitude:  lat,
-          longitude: lng,
-          source:    "here",
-        });
+        const isFuel =
+          cats.some((c) => c.startsWith("700-7600") || c.startsWith("700-7400")) ||
+          Boolean(item.title?.toLowerCase().match(/fuel|petrol|gas|noc|total|oil|kobil|nile|petroleum/));
+        if (!isFuel) continue;
+        if (addItem(item)) added++;
       }
-      console.log(`${items.length} results, ${added} new`);
+      console.log(`${items.length} results, ${added} new fuel`);
     } catch (e) { console.log(`❌ ${e.message}`); }
-
     await sleep(300);
   }
+
   console.log(`   → ${results.length} stations`);
   return results;
 }
@@ -203,6 +232,19 @@ async function fromFoursquare() {
   const SEARCHES = ["gas station", "fuel station", "petrol station", "NOC", "Total", "Oilibya"];
   const seen     = new Set();
   const results  = [];
+
+  // Validate key with a single probe request before looping
+  {
+    const probe = await fetch(
+      `https://api.foursquare.com/v3/places/search?query=test&ll=${CENTER.lat},${CENTER.lng}&limit=1`,
+      { headers: { Authorization: key, Accept: "application/json" } }
+    ).catch(() => null);
+    if (!probe || probe.status === 401) {
+      console.log("   ⚠️  Foursquare key returned 401 — key may be expired or invalid.");
+      console.log("   Get a new free key at developer.foursquare.com → My Apps → Create App");
+      return [];
+    }
+  }
 
   for (const q of SEARCHES) {
     process.stdout.write(`   "${q}"... `);
@@ -251,35 +293,118 @@ async function fromFoursquare() {
   return results;
 }
 
-// ─── Source 4: Google Places ─────────────────────────────────────────────────
-async function fromGoogle() {
+// ─── Source 4a: Google Places — Grid Nearby Search (comprehensive) ───────────
+// Divides Addis Ababa into a grid and runs a Nearby Search at each point
+// using type=gas_station. This catches stations that keyword searches miss.
+async function fromGoogleGrid() {
   const key = process.env.GOOGLE_MAPS_KEY;
-  if (!key) { console.log("\n⏭️  Source 4: Google Places — skipped (no GOOGLE_MAPS_KEY in .env)"); return []; }
+  if (!key) { console.log("\n⏭️  Source 4a: Google Nearby Grid — skipped (no GOOGLE_MAPS_KEY in .env)"); return []; }
 
-  console.log("\n📡 Source 4: Google Places");
+  console.log("\n📡 Source 4a: Google Places Nearby Search (systematic grid)");
+
+  // Grid covering Addis Ababa proper — ~0.025° ≈ 2.8 km spacing
+  const LAT_MIN = 8.87, LAT_MAX = 9.16, LAT_STEP = 0.025;
+  const LNG_MIN = 38.64, LNG_MAX = 38.89, LNG_STEP = 0.027;
+  const SEARCH_RADIUS = 2500; // metres — overlaps with adjacent grid cells
+
+  const gridPoints = [];
+  for (let lat = LAT_MIN; lat <= LAT_MAX + 1e-9; lat += LAT_STEP) {
+    for (let lng = LNG_MIN; lng <= LNG_MAX + 1e-9; lng += LNG_STEP) {
+      gridPoints.push({ lat: parseFloat(lat.toFixed(5)), lng: parseFloat(lng.toFixed(5)) });
+    }
+  }
+  console.log(`   Grid: ${gridPoints.length} points, ${SEARCH_RADIUS}m radius each`);
+
+  const seen    = new Set();
+  const results = [];
+
+  for (let i = 0; i < gridPoints.length; i++) {
+    const { lat, lng } = gridPoints[i];
+    process.stdout.write(`   [${i + 1}/${gridPoints.length}] (${lat.toFixed(3)},${lng.toFixed(3)})... `);
+
+    try {
+      let url =
+        `https://maps.googleapis.com/maps/api/place/nearbysearch/json` +
+        `?location=${lat},${lng}` +
+        `&radius=${SEARCH_RADIUS}` +
+        `&type=gas_station` +
+        `&key=${key}`;
+
+      let pageCount = 0;
+      let pointAdded = 0;
+
+      while (url && pageCount < 3) {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        if (data.status === "REQUEST_DENIED") {
+          console.log(`❌ API key rejected: ${data.error_message}`);
+          return results;
+        }
+
+        for (const place of data.results || []) {
+          if (seen.has(place.place_id)) continue;
+          seen.add(place.place_id);
+
+          const plat = place.geometry?.location?.lat;
+          const plng = place.geometry?.location?.lng;
+          if (!plat || !plng) continue;
+
+          pointAdded++;
+          results.push({
+            name:      place.name,
+            area:      detectArea(place.vicinity || place.name),
+            address:   place.vicinity || null,
+            latitude:  plat,
+            longitude: plng,
+            source:    "google",
+            place_id:  place.place_id,
+          });
+        }
+
+        if (data.next_page_token) {
+          await sleep(2200); // Google requires a delay before next_page_token is valid
+          url =
+            `https://maps.googleapis.com/maps/api/place/nearbysearch/json` +
+            `?pagetoken=${data.next_page_token}` +
+            `&key=${key}`;
+          pageCount++;
+        } else {
+          url = null;
+        }
+      }
+      console.log(`${pointAdded} new`);
+    } catch (e) { console.log(`❌ ${e.message}`); }
+
+    await sleep(150); // stay under quota
+  }
+
+  console.log(`   → ${results.length} unique stations from grid`);
+  return results;
+}
+
+// ─── Source 4b: Google Places — Ethiopian brand text search (supplement) ──────
+// Catches named stations that may not surface in the Nearby Search type filter
+async function fromGoogleBrands() {
+  const key = process.env.GOOGLE_MAPS_KEY;
+  if (!key) return [];
+
+  console.log("\n📡 Source 4b: Google Places Text Search (Ethiopian fuel brands)");
 
   const SEARCHES = [
-    "fuel station Addis Ababa",
-    "petrol station Addis Ababa",
-    "gas station Addis Ababa",
-    "NOC Ethiopia",
-    "Total Ethiopia Addis",
-    "Oil Libya Addis Ababa",
-    "Nile Petroleum Addis",
+    "NOC fuel station Addis Ababa",
+    "Total Ethiopia Addis Ababa",
+    "Oilibya Addis Ababa",
+    "Nile Petroleum Addis Ababa",
     "Kobil Addis Ababa",
-    "Oromo fuel station",
-    "Bekele Walelegn fuel",
+    "Bekele Walelegn fuel Addis",
+    "Libya Oil Ethiopia Addis",
     "ነዳጅ ጣቢያ አዲስ አበባ",
   ];
 
   const seen    = new Set();
   const results = [];
-
-  async function fetchPage(url) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  }
 
   for (const q of SEARCHES) {
     process.stdout.write(`   "${q}"... `);
@@ -292,10 +417,12 @@ async function fromGoogle() {
         `&key=${key}`;
 
       let pageCount = 0;
-      let pageAdded = 0;
+      let added = 0;
 
       while (url && pageCount < 3) {
-        const data = await fetchPage(url);
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
 
         if (data.status === "REQUEST_DENIED") {
           console.log(`❌ ${data.error_message}`);
@@ -310,7 +437,7 @@ async function fromGoogle() {
           const lng = place.geometry?.location?.lng;
           if (!lat || !lng) continue;
 
-          pageAdded++;
+          added++;
           results.push({
             name:      place.name,
             area:      detectArea(place.formatted_address || place.name),
@@ -323,7 +450,7 @@ async function fromGoogle() {
         }
 
         if (data.next_page_token) {
-          await sleep(2200); // Google requires delay before next_page_token is valid
+          await sleep(2200);
           url =
             `https://maps.googleapis.com/maps/api/place/textsearch/json` +
             `?pagetoken=${data.next_page_token}` +
@@ -333,14 +460,13 @@ async function fromGoogle() {
           url = null;
         }
       }
-
-      console.log(`${pageAdded} new`);
+      console.log(`${added} new`);
     } catch (e) { console.log(`❌ ${e.message}`); }
 
     await sleep(500);
   }
 
-  console.log(`   → ${results.length} stations`);
+  console.log(`   → ${results.length} additional stations from brand searches`);
   return results;
 }
 
@@ -361,30 +487,58 @@ async function run() {
   console.log("⛽  FuelETH Multi-Source Station Scraper");
   console.log("═".repeat(50));
 
-  // Fetch from all sources in parallel
-  const [osm, here, fsq, google] = await Promise.all([
+  // Google grid runs first (sequential) so its seen-set deduplicates brands pass
+  const googleGrid   = await fromGoogleGrid();
+  const googleBrands = await fromGoogleBrands();
+
+  // Merge Google results, deduplicating by place_id
+  const googleSeen = new Set(googleGrid.map((s) => s.place_id));
+  const googleNew  = googleBrands.filter((s) => !googleSeen.has(s.place_id));
+  const google     = [...googleGrid, ...googleNew];
+
+  // Fetch remaining sources in parallel
+  const [osm, here, fsq] = await Promise.all([
     fromOverpass(),
     fromHERE(),
     fromFoursquare(),
-    fromGoogle(),
   ]);
 
   const all = [...osm, ...here, ...fsq, ...google];
   console.log(`\n─── Combining sources ──────────────────────────────`);
-  console.log(`OSM: ${osm.length}  HERE: ${here.length}  Foursquare: ${fsq.length}  Google: ${google.length}`);
+  console.log(`OSM: ${osm.length}  HERE: ${here.length}  Foursquare: ${fsq.length}  Google: ${google.length} (grid: ${googleGrid.length} + brands: ${googleNew.length})`);
   console.log(`Total before dedup: ${all.length}`);
 
-  const unique = deduplicate(all);
-  console.log(`Total after dedup (${DEDUP_KM * 1000}m threshold): ${unique.length}`);
+  const deduped = deduplicate(all);
+  console.log(`Total after cross-source dedup (${DEDUP_KM * 1000}m): ${deduped.length}`);
+
+  // ── Load existing DB stations to avoid overwriting verified/manual entries ──
+  console.log(`\n📥 Loading existing stations from DB...`);
+  const { data: existing, error: loadErr } = await supabase
+    .from("stations")
+    .select("latitude, longitude, place_id");
+  if (loadErr) { console.error("❌ Could not load existing stations:", loadErr.message); return; }
+  console.log(`   ${existing.length} stations already in DB`);
+
+  // Skip any scraped station within 80m of an existing DB record
+  const unique = deduped.filter((s) =>
+    !existing.some((e) => haversine(e.latitude, e.longitude, s.latitude, s.longitude) < DEDUP_KM)
+  );
+  console.log(`   ${deduped.length - unique.length} skipped (already covered by existing stations)`);
+  console.log(`   ${unique.length} genuinely new stations to insert`);
 
   // Preview
-  console.log(`\n📋 Sample (first 8):`);
+  console.log(`\n📋 Sample (first 8 new):`);
   unique.slice(0, 8).forEach((s) =>
     console.log(`  [${s.source.padEnd(10)}] ${s.name} — ${s.area} (${s.latitude.toFixed(4)}, ${s.longitude.toFixed(4)})`)
   );
 
-  // Insert into Supabase
-  console.log(`\n📤 Inserting into Supabase...`);
+  if (!unique.length) {
+    console.log("\n✅ Nothing new to insert — database is already up to date.");
+    return;
+  }
+
+  // Insert only genuinely new stations (no upsert — we deliberately never overwrite existing rows)
+  console.log(`\n📤 Inserting ${unique.length} new stations into Supabase...`);
   let inserted = 0;
   let failed   = 0;
 
@@ -400,6 +554,7 @@ async function run() {
       verified:  false,
     }));
 
+    // ignoreDuplicates:true = skip on place_id conflict, never overwrite
     const { error } = await supabase
       .from("stations")
       .upsert(batch, { onConflict: "place_id", ignoreDuplicates: true });
@@ -415,7 +570,7 @@ async function run() {
 
   console.log("\n" + "═".repeat(50));
   console.log(`✅ Done — ${inserted} inserted/updated, ${failed} failed`);
-  console.log(`\nSources used: OSM${process.env.HERE_API_KEY ? " + HERE" : ""}${process.env.FOURSQUARE_API_KEY ? " + Foursquare" : ""}${process.env.GOOGLE_MAPS_KEY ? " + Google" : ""}`);
+  console.log(`\nSources used: OSM${process.env.HERE_API_KEY ? " + HERE" : ""}${process.env.FOURSQUARE_API_KEY ? " + Foursquare" : ""}${process.env.GOOGLE_MAPS_KEY ? " + Google (grid + brands)" : ""}`);
   console.log(`\nNext: open the Admin Dashboard → Stations to review names and mark verified stations.`);
 }
 
